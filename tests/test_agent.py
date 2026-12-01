@@ -1,10 +1,9 @@
-import asyncio
 import json
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import patch
 
-from fastapi import BackgroundTasks, HTTPException
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
@@ -47,27 +46,25 @@ class AgentTests(unittest.TestCase):
             rule_name="High risk",
             triggered_at=datetime(2026, 11, 26, 10, tzinfo=timezone.utc),
         )
-        tasks = BackgroundTasks()
-
         with (
             patch.dict("os.environ", {"AGENT_WEBHOOK_TOKEN": "test-token"}),
             patch.object(main.agent_graph, "invoke", return_value={"events": {"values": []}}) as invoke,
             patch.object(main, "write_audit_record") as audit,
         ):
-            response = main.handle_kibana_alert(
-                trigger, tasks, "Bearer test-token"
-            )
+            main.trigger_records.clear()
+            with main.trigger_queue.mutex:
+                main.trigger_queue.queue.clear()
+            response = main.handle_kibana_alert(trigger, "Bearer test-token")
 
-            self.assertEqual("accepted", response["status"])
+            self.assertEqual("queued", response["status"])
             self.assertEqual("rule-1", response["rule_id"])
             invoke.assert_not_called()
-            self.assertEqual(1, len(tasks.tasks))
-
-            asyncio.run(tasks())
-            invoke.assert_called_once()
+            self.assertEqual(1, main.trigger_queue.qsize())
             audit.assert_called_once()
+            queued = main.trigger_records[response["trigger_id"]]
+            self.assertEqual("queued", queued["status"])
 
-    def test_http_endpoint_returns_202(self):
+    def test_http_endpoint_returns_200(self):
         payload = {
             "source": "kibana",
             "rule_id": "rule-1",
@@ -75,6 +72,9 @@ class AgentTests(unittest.TestCase):
             "alert_id": "alert-1",
             "triggered_at": "2026-11-26T10:00:00Z",
         }
+        main.trigger_records.clear()
+        with main.trigger_queue.mutex:
+            main.trigger_queue.queue.clear()
         with (
             patch.dict("os.environ", {"AGENT_WEBHOOK_TOKEN": "test-token"}),
             patch.object(
@@ -88,8 +88,35 @@ class AgentTests(unittest.TestCase):
                 headers={"Authorization": "Bearer test-token"},
             )
 
-        self.assertEqual(202, response.status_code)
-        self.assertEqual("accepted", response.json()["status"])
+        self.assertEqual(200, response.status_code)
+        self.assertEqual("queued", response.json()["status"])
+
+    def test_queue_and_trigger_status_are_available(self):
+        payload = {
+            "source": "kibana",
+            "rule_id": "rule-1",
+            "rule_name": "High risk",
+            "triggered_at": "2026-11-26T10:00:00Z",
+        }
+        main.trigger_records.clear()
+        with main.trigger_queue.mutex:
+            main.trigger_queue.queue.clear()
+        with (
+            patch.dict("os.environ", {"AGENT_WEBHOOK_TOKEN": "test-token"}),
+            patch.object(main, "write_audit_record"),
+        ):
+            client = TestClient(main.app)
+            accepted = client.post(
+                "/webhook/kibana",
+                json=payload,
+                headers={"Authorization": "Bearer test-token"},
+            )
+            trigger_id = accepted.json()["trigger_id"]
+            trigger_status = client.get(f"/triggers/{trigger_id}")
+            queue_status = client.get("/queue")
+
+        self.assertEqual("queued", trigger_status.json()["status"])
+        self.assertEqual(1, queue_status.json()["pending"])
 
     def test_audit_record_is_indexed_with_alert_id(self):
         captured = {}
@@ -118,7 +145,7 @@ class AgentTests(unittest.TestCase):
         trigger = main.AlertTrigger(rule_id="rule-1", rule_name="High risk")
         with patch.dict("os.environ", {"AGENT_WEBHOOK_TOKEN": "expected"}):
             with self.assertRaises(HTTPException) as error:
-                main.handle_kibana_alert(trigger, BackgroundTasks(), "Bearer wrong")
+                main.handle_kibana_alert(trigger, "Bearer wrong")
 
         self.assertEqual(401, error.exception.status_code)
 

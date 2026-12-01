@@ -3,13 +3,16 @@ import json
 import logging
 import os
 import secrets
+import queue
+import threading
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, TypedDict
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from langgraph.graph import END, START, StateGraph
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
@@ -17,6 +20,11 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 logger = logging.getLogger(__name__)
 FUTURE_TIMESTAMP_TOLERANCE_MINUTES = 2
 AUDIT_INDEX = "agent-audit-logs"
+trigger_records: dict[str, dict[str, Any]] = {}
+trigger_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+trigger_queue_lock = threading.Lock()
+queue_worker_stop = threading.Event()
+queue_worker_thread: threading.Thread | None = None
 
 
 class AlertTrigger(BaseModel):
@@ -99,7 +107,11 @@ def elasticsearch_headers() -> dict[str, str]:
 
 
 def write_audit_record(
-    trigger_id: str, trigger_data: TriggerState, matched_events: int
+    trigger_id: str,
+    trigger_data: TriggerState,
+    matched_events: int,
+    status: str = "completed",
+    error: str | None = None,
 ) -> None:
     document = {
         "@timestamp": datetime.now(timezone.utc).isoformat(),
@@ -108,9 +120,11 @@ def write_audit_record(
         "rule_id": trigger_data["rule_id"],
         "rule_name": trigger_data["rule_name"],
         "triggered_at": trigger_data["triggered_at"],
-        "status": "completed",
+        "status": status,
         "matched_events": matched_events,
     }
+    if error:
+        document["error"] = error
     request = Request(
         f"{os.getenv('ELASTICSEARCH_URL', 'http://elasticsearch:9200').rstrip('/')}/{AUDIT_INDEX}/_doc",
         data=json.dumps(document).encode(),
@@ -125,12 +139,35 @@ def write_audit_record(
 
 
 def process_alert(trigger_id: str, trigger_data: TriggerState) -> None:
+    with trigger_queue_lock:
+        trigger_records[trigger_id]["status"] = "processing"
+        trigger_records[trigger_id]["started_at"] = datetime.now(
+            timezone.utc
+        ).isoformat()
     try:
         result = agent_graph.invoke({"trigger": trigger_data, "events": {}})
         values = result["events"].get("values", [])
         write_audit_record(trigger_id, trigger_data, len(values))
-    except (RuntimeError, ValueError):
+        with trigger_queue_lock:
+            trigger_records[trigger_id]["status"] = "completed"
+            trigger_records[trigger_id]["matched_events"] = len(values)
+            trigger_records[trigger_id]["finished_at"] = datetime.now(
+                timezone.utc
+            ).isoformat()
+    except (RuntimeError, ValueError) as error:
         logger.exception("Analysis failed for accepted trigger %s", trigger_id)
+        with trigger_queue_lock:
+            trigger_records[trigger_id]["status"] = "failed"
+            trigger_records[trigger_id]["finished_at"] = datetime.now(
+                timezone.utc
+            ).isoformat()
+            trigger_records[trigger_id]["error"] = str(error)
+        try:
+            write_audit_record(
+                trigger_id, trigger_data, 0, status="failed", error=str(error)
+            )
+        except RuntimeError:
+            logger.exception("Writing failed agent audit record failed")
         raise
 
     logger.info(
@@ -148,7 +185,53 @@ workflow.add_edge(START, "query_high_risk_events")
 workflow.add_edge("query_high_risk_events", END)
 agent_graph = workflow.compile()
 
-app = FastAPI(title="Threat analysis trigger", version="1.0.0")
+
+def queue_worker() -> None:
+    while not queue_worker_stop.is_set():
+        try:
+            trigger_id, trigger_data = trigger_queue.get(timeout=1)
+        except queue.Empty:
+            continue
+        try:
+            process_alert(trigger_id, trigger_data)
+        except (RuntimeError, ValueError):
+            pass
+        finally:
+            trigger_queue.task_done()
+
+
+def start_queue_worker() -> None:
+    global queue_worker_thread
+    queue_worker_stop.clear()
+    if queue_worker_thread is None or not queue_worker_thread.is_alive():
+        queue_worker_thread = threading.Thread(
+            target=queue_worker,
+            name="langgraph-trigger-worker",
+            daemon=True,
+        )
+        queue_worker_thread.start()
+
+
+def stop_queue_worker() -> None:
+    queue_worker_stop.set()
+    if queue_worker_thread is not None:
+        queue_worker_thread.join(timeout=2)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    start_queue_worker()
+    try:
+        yield
+    finally:
+        stop_queue_worker()
+
+
+app = FastAPI(
+    title="Threat analysis trigger",
+    version="1.0.0",
+    lifespan=lifespan,
+)
 
 
 @app.get("/healthz")
@@ -156,10 +239,29 @@ def healthcheck() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.post("/webhook/kibana", status_code=202)
+@app.get("/queue")
+def get_queue_status() -> dict[str, Any]:
+    with trigger_queue_lock:
+        records = [dict(record) for record in trigger_records.values()]
+    return {
+        "pending": trigger_queue.qsize(),
+        "processing": sum(record["status"] == "processing" for record in records),
+        "triggers": records,
+    }
+
+
+@app.get("/triggers/{trigger_id}")
+def get_trigger_status(trigger_id: str) -> dict[str, Any]:
+    with trigger_queue_lock:
+        record = trigger_records.get(trigger_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Trigger not found")
+    return dict(record)
+
+
+@app.post("/webhook/kibana", status_code=200)
 def handle_kibana_alert(
     trigger: AlertTrigger,
-    background_tasks: BackgroundTasks,
     authorization: str | None = Header(default=None),
 ) -> dict[str, str]:
     expected_token = os.getenv("AGENT_WEBHOOK_TOKEN")
@@ -178,9 +280,22 @@ def handle_kibana_alert(
         "alert_id": trigger.alert_id,
         "triggered_at": trigger.triggered_at.isoformat(),
     }
-    background_tasks.add_task(process_alert, trigger_id, trigger_data)
+    with trigger_queue_lock:
+        trigger_records[trigger_id] = {
+            "trigger_id": trigger_id,
+            "status": "queued",
+            "matched_events": 0,
+            "queued_at": datetime.now(timezone.utc).isoformat(),
+        }
+    trigger_queue.put((trigger_id, trigger_data))
+    try:
+        write_audit_record(
+            trigger_id, trigger_data, 0, status="queued"
+        )
+    except RuntimeError:
+        logger.exception("Writing queued agent audit record failed")
     return {
-        "status": "accepted",
+        "status": "queued",
         "trigger_id": trigger_id,
         "rule_id": trigger.rule_id,
     }
