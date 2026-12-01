@@ -8,11 +8,14 @@ def register(params)
 
   @weights = {
     threat_intel_match: 80,
-    authentication_failure: 25,
-    suspicious_process_parent: 60,
+    authentication_failure: 5,
+    multiple_authentication_failures: 25,
+    shell_execution: 5,
+    shell_risky_context: 40,
+    base64_command: 55,
     suspicious_payload_pattern: 30
   }.freeze
-  @shell_processes = %w[powershell pwsh cmd wscript cscript mshta].freeze
+  @shell_processes = %w[powershell pwsh cmd wscript cscript mshta bash sh zsh dash].freeze
   @document_processes = %w[winword excel outlook powerpnt acrord32].freeze
   @threat_intel_fields = {
     "[source][ip]" => "[@metadata][threat_intel][source_ip]",
@@ -21,6 +24,10 @@ def register(params)
   }.freeze
   @suspicious_payload_pattern =
     /(?:union(?:\s|%20|\+)+select|<\s*script|(?:\.\.(?:\/|%2f)){3,}|-enc(?:\s|%20|\+)+[a-z0-9+\/=%]{20,})/i
+  @base64_command_pattern =
+    /(?:base64(?:\.exe)?(?:\s+(?:-d|--decode)|\s)|-enc(?:odedcommand)?(?:\s|%20|\+)+[a-z0-9+\/=%]{20,}|frombase64string|[a-z0-9+\/]{40,}={0,2})/i
+  @multiple_failure_pattern =
+    /(?:multiple|repeated|brute.?force|consecutive)\s+(?:failed|unsuccessful)\s+(?:login|logon|authentication)|(?:failed|unsuccessful)\s+(?:login|logon|authentication)\s+(?:attempts?|count)\s*(?:>=?|:|=)?\s*[2-9]|\d+\s+(?:failed|unsuccessful)\s+(?:login|logon|authentication)\s+(?:attempts?|count)?/i
   @normalize_proc = lambda do |value|
     value.to_s.tr("\\", "/").split("/").last.to_s.downcase.sub(/\.exe\z/, "")
   end
@@ -52,18 +59,63 @@ def filter(event)
   end
 
   if (categories.include?("authentication") && outcome == "failure") || event_code == "4625"
-    score += @weights[:authentication_failure]
-    reasons << "authentication_failure"
+    failure_count_fields = [
+      "[authentication][failure_count]",
+      "[authentication][failed_attempt_count]",
+      "[authentication][failed_login_attempts]",
+      "[event][failure_count]",
+      "[event][failed_attempt_count]",
+      "[event][failed_login_count]",
+      "[failed_login_count]",
+      "[failed_login_attempts]",
+      "[failure][count]",
+      "[login][failure_count]",
+      "[winlog][event_data][FailureCount]",
+      "[winlog][event_data][LogonFailureCount]"
+    ]
+    failure_count = failure_count_fields.filter_map do |field|
+      value = event.get(field)
+      Integer(value, exception: false) if value
+    end.max
+    raw_text = [
+      event.get("[message]"),
+      event.get("[event][reason]")
+    ].compact.join(" ")
+    multiple_failures =
+      (failure_count && failure_count >= 2) ||
+      raw_text.match?(@multiple_failure_pattern)
+
+    if multiple_failures
+      score += @weights[:multiple_authentication_failures]
+      reasons << "multiple_authentication_failures"
+    else
+      score += @weights[:authentication_failure]
+      reasons << "authentication_failure"
+    end
   end
 
   process_name = @normalize_proc.call(event.get("[process][name]"))
   parent_name = @normalize_proc.call(event.get("[process][parent][name]"))
-  if @shell_processes.include?(process_name) && @document_processes.include?(parent_name)
-    score += @weights[:suspicious_process_parent]
-    reasons << "suspicious_process_parent"
+  raw_text = [event.get("[message]"), event.get("[url][path]")].compact.join(" ")
+  command_line = event.get("[process][command_line]").to_s
+  process_text = "#{raw_text} #{command_line}"
+
+  if process_text.match?(@base64_command_pattern)
+    score += @weights[:base64_command]
+    reasons << "base64_command"
+  elsif @shell_processes.include?(process_name)
+    risky_shell_context =
+      @document_processes.include?(parent_name) ||
+      /(?:invoke-webrequest|iwr|curl|wget|download(?:string|file)?|certutil|frombase64string|-enc(?:odedcommand)?|-w(?:indowstyle)?\s+hidden|[\/\\]temp[\/\\])/i.match?(process_text)
+    if risky_shell_context
+      score += @weights[:shell_risky_context]
+      reasons << "shell_risky_context"
+    else
+      score += @weights[:shell_execution]
+      reasons << "shell_execution"
+    end
   end
 
-  raw_text = [event.get("[message]"), event.get("[url][path]")].compact.join(" ")
   if raw_text.match?(@suspicious_payload_pattern)
     score += @weights[:suspicious_payload_pattern]
     reasons << "suspicious_payload_pattern"
