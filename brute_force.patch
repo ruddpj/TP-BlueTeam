@@ -1,0 +1,273 @@
+diff --git a/.env.example b/.env.example
+index 83aca80..f268422 100644
+--- a/.env.example
++++ b/.env.example
+@@ -18,4 +18,7 @@ ELASTICSEARCH_API_KEY=
+ ELASTICSEARCH_USERNAME=
+ ELASTICSEARCH_PASSWORD=
+ RISK_SCORE_THRESHOLD=70
++# Failed logins from one IP within the window that mark further attempts as brute force.
++BRUTE_FORCE_THRESHOLD=5
++BRUTE_FORCE_WINDOW_SECONDS=300
+ ALERT_LOOKBACK_MINUTES=60
+diff --git a/logstash.conf b/logstash.conf
+index ea3d423..dcf05e9 100644
+--- a/logstash.conf
++++ b/logstash.conf
+@@ -107,7 +107,11 @@ filter {
+   # 6. Score structured security signals
+   ruby {
+     path          => "/usr/share/logstash/scripts/risk_scorer.rb"
+-    script_params => { "threshold" => "${RISK_SCORE_THRESHOLD:50}" }
++    script_params => {
++      "threshold"                  => "${RISK_SCORE_THRESHOLD:50}"
++      "brute_force_threshold"      => "${BRUTE_FORCE_THRESHOLD:5}"
++      "brute_force_window_seconds" => "${BRUTE_FORCE_WINDOW_SECONDS:300}"
++    }
+   }
+ 
+   # 7. Enrich IP addresses with GeoIP metadata after risk score calculation
+diff --git a/podman-compose.yml b/podman-compose.yml
+index e3b4204..f72d675 100644
+--- a/podman-compose.yml
++++ b/podman-compose.yml
+@@ -128,6 +128,8 @@ services:
+     image: docker.elastic.co/logstash/logstash:8.11.0
+     environment:
+       RISK_SCORE_THRESHOLD: ${RISK_SCORE_THRESHOLD:-70}
++      BRUTE_FORCE_THRESHOLD: ${BRUTE_FORCE_THRESHOLD:-5}
++      BRUTE_FORCE_WINDOW_SECONDS: ${BRUTE_FORCE_WINDOW_SECONDS:-300}
+     volumes:
+       - ./logstash.conf:/usr/share/logstash/pipeline/logstash.conf:ro,z
+       - ./scripts/risk_scorer.rb:/usr/share/logstash/scripts/risk_scorer.rb:ro,z
+diff --git a/scripts/risk_scorer.rb b/scripts/risk_scorer.rb
+index ecb2525..39ecb0e 100644
+--- a/scripts/risk_scorer.rb
++++ b/scripts/risk_scorer.rb
+@@ -1,15 +1,36 @@
+ # frozen_string_literal: true
+ 
++require "time"
++
+ def register(params)
+   @risk_score_threshold = Integer(params.fetch("threshold", "50"))
+   unless (1..100).cover?(@risk_score_threshold)
+     raise ArgumentError, "RISK_SCORE_THRESHOLD must be between 1 and 100"
+   end
+ 
++  # Brute force detection across events: every failed login from an IP that already
++  # has >= brute_force_threshold failures inside the sliding window gets extra weight.
++  @brute_force_threshold = Integer(params.fetch("brute_force_threshold", "5"))
++  @brute_force_window_seconds = Integer(params.fetch("brute_force_window_seconds", "300"))
++  unless @brute_force_threshold >= 2
++    raise ArgumentError, "BRUTE_FORCE_THRESHOLD must be at least 2"
++  end
++  unless @brute_force_window_seconds.positive?
++    raise ArgumentError, "BRUTE_FORCE_WINDOW_SECONDS must be positive"
++  end
++  # In-memory state shared by all Logstash pipeline workers, hence the mutex.
++  # It is lost on Logstash restart; counts are rebuilt from new events.
++  @failed_logins_by_ip = {}
++  @brute_force_lock = Mutex.new
++  @events_since_cleanup = 0
++  @max_tracked_failures_per_ip = 1000
++
+   @weights = {
+     threat_intel_match: 80,
+     authentication_failure: 5,
+     multiple_authentication_failures: 25,
++    brute_force: 65,
++    success_after_brute_force: 85,
+     shell_execution: 5,
+     shell_risky_context: 40,
+     base64_command: 55,
+@@ -58,7 +79,10 @@ def filter(event)
+     event.set("[threat][indicator][type]", "ipv4-addr")
+   end
+ 
+-  if (categories.include?("authentication") && outcome == "failure") || event_code == "4625"
++  auth_failure = (categories.include?("authentication") && outcome == "failure") || event_code == "4625"
++  auth_success = (categories.include?("authentication") && outcome == "success") || event_code == "4624"
++
++  if auth_failure
+     failure_count_fields = [
+       "[authentication][failure_count]",
+       "[authentication][failed_attempt_count]",
+@@ -94,6 +118,24 @@ def filter(event)
+     end
+   end
+ 
++  attacker_ip = event.get("[source][ip]") || event.get("[client][ip]")
++  if attacker_ip && (auth_failure || auth_success)
++    recent_failures = count_recent_failures(attacker_ip.to_s, event_epoch(event), auth_failure)
++    event.set("[soc][risk][failed_logins_in_window]", recent_failures)
++
++    if recent_failures >= @brute_force_threshold
++      if auth_failure
++        score += @weights[:brute_force]
++        reasons << "brute_force"
++      else
++        score += @weights[:success_after_brute_force]
++        reasons << "success_after_brute_force"
++      end
++      event.set("[threat][technique][id]", ["T1110"])
++      event.set("[threat][technique][name]", ["Brute Force"])
++    end
++  end
++
+   process_name = @normalize_proc.call(event.get("[process][name]"))
+   parent_name = @normalize_proc.call(event.get("[process][parent][name]"))
+   raw_text = [event.get("[message]"), event.get("[url][path]")].compact.join(" ")
+@@ -129,3 +171,35 @@ def filter(event)
+   event.tag("risk_assessed")
+   [event]
+ end
++
++# Records a failed login (when record is true) and returns how many failed logins
++# this IP has inside the sliding window ending at the event's timestamp.
++def count_recent_failures(ip, now, record)
++  window_start = now - @brute_force_window_seconds
++  @brute_force_lock.synchronize do
++    failures = @failed_logins_by_ip[ip] ||= []
++    failures.reject! { |time| time < window_start }
++    failures << now if record
++    failures.shift while failures.length > @max_tracked_failures_per_ip
++    count = failures.length
++    @failed_logins_by_ip.delete(ip) if failures.empty?
++
++    @events_since_cleanup += 1
++    if @events_since_cleanup >= 1000
++      @failed_logins_by_ip.delete_if { |_, times| times.empty? || times.max < window_start }
++      @events_since_cleanup = 0
++    end
++    count
++  end
++end
++
++# Event time in epoch seconds, so replaying a Kafka backlog counts correctly.
++def event_epoch(event)
++  value = event.get("[@timestamp]")
++  return Time.now.to_f if value.nil?
++  return value.to_f if value.respond_to?(:to_f) && !value.is_a?(String)
++
++  Time.parse(value.to_s).to_f
++rescue ArgumentError
++  Time.now.to_f
++end
+diff --git a/tests/test_risk_scorer.rb b/tests/test_risk_scorer.rb
+index eb0f981..62700ca 100644
+--- a/tests/test_risk_scorer.rb
++++ b/tests/test_risk_scorer.rb
+@@ -204,6 +204,76 @@ class RiskScorerTest
+     raise "out-of-range risk score threshold was accepted"
+   end
+ 
++
++  def test_brute_force_starts_at_threshold_within_window
++    scorer = build_scorer("70")
++    events = (0...6).map { |i| failed_login("203.0.113.45", "2026-12-01T10:00:%02dZ" % i) }
++    events.each { |event| scorer.send(:filter, event) }
++
++    assert_equal 5, events[3].get("[event][risk_score]"), "4th failure is still a single failure"
++    assert_equal 4, events[3].get("[soc][risk][failed_logins_in_window]"), "4th failure window count"
++    assert_equal 70, events[4].get("[event][risk_score]"), "5th failure gets brute force weight"
++    assert_equal "high", events[4].get("[soc][risk][status]"), "5th failure is high risk"
++    assert_equal %w[authentication_failure brute_force], events[4].get("[soc][risk][reasons]"), "brute force reasons"
++    assert_equal ["T1110"], events[4].get("[threat][technique][id]"), "MITRE technique"
++    assert_equal 70, events[5].get("[event][risk_score]"), "every further failure stays high"
++  end
++
++  def test_failures_outside_window_are_forgotten
++    scorer = build_scorer("70")
++    4.times { |i| scorer.send(:filter, failed_login("203.0.113.45", "2026-12-01T10:00:%02dZ" % i)) }
++    late = failed_login("203.0.113.45", "2026-12-01T10:10:00Z")
++
++    scorer.send(:filter, late)
++
++    assert_equal 1, late.get("[soc][risk][failed_logins_in_window]"), "old failures dropped from window"
++    assert_equal 5, late.get("[event][risk_score]"), "no brute force after window expired"
++  end
++
++  def test_brute_force_is_counted_per_ip
++    scorer = build_scorer("70")
++    4.times { |i| scorer.send(:filter, failed_login("203.0.113.45", "2026-12-01T10:00:%02dZ" % i)) }
++    other = failed_login("198.51.100.20", "2026-12-01T10:00:05Z")
++
++    scorer.send(:filter, other)
++
++    assert_equal 1, other.get("[soc][risk][failed_logins_in_window]"), "other IP has its own counter"
++    assert_equal 5, other.get("[event][risk_score]"), "other IP is not brute forcing"
++  end
++
++  def test_successful_login_after_brute_force_is_high
++    scorer = build_scorer("70")
++    5.times { |i| scorer.send(:filter, failed_login("203.0.113.45", "2026-12-01T10:00:%02dZ" % i)) }
++    success = successful_login("203.0.113.45", "2026-12-01T10:00:06Z")
++
++    scorer.send(:filter, success)
++
++    assert_equal 85, success.get("[event][risk_score]"), "success after brute force score"
++    assert_equal ["success_after_brute_force"], success.get("[soc][risk][reasons]"), "success after brute force reason"
++    assert_equal "high", success.get("[soc][risk][status]"), "success after brute force is high"
++  end
++
++  def test_normal_successful_login_is_low
++    scorer = build_scorer("70")
++    success = successful_login("203.0.113.45", "2026-12-01T10:00:06Z")
++
++    scorer.send(:filter, success)
++
++    assert_equal 0, success.get("[event][risk_score]"), "plain successful login score"
++    assert_equal "low", success.get("[soc][risk][status]"), "plain successful login status"
++  end
++
++  def test_rejects_invalid_brute_force_params
++    [{ "brute_force_threshold" => "1" }, { "brute_force_window_seconds" => "0" }].each do |params|
++      begin
++        Object.new.send(:register, { "threshold" => "70" }.merge(params))
++      rescue ArgumentError
++        next
++      end
++      raise "invalid brute force params were accepted: #{params.inspect}"
++    end
++  end
++
+   def run
+     tests = %i[
+       test_scores_windows_process_chain_and_caps_score
+@@ -217,6 +287,12 @@ class RiskScorerTest
+       test_base64_command_adds_fifty_five
+       test_marks_unmatched_events_as_low
+       test_rejects_out_of_range_threshold
++      test_brute_force_starts_at_threshold_within_window
++      test_failures_outside_window_are_forgotten
++      test_brute_force_is_counted_per_ip
++      test_successful_login_after_brute_force_is_high
++      test_normal_successful_login_is_low
++      test_rejects_invalid_brute_force_params
+     ]
+     tests.each { |test| public_send(test) }
+     puts "#{tests.length} risk scorer tests passed"
+@@ -229,6 +305,22 @@ class RiskScorerTest
+     scorer.send(:register, { "threshold" => threshold })
+     scorer
+   end
++
++  def failed_login(ip, timestamp)
++    FakeEvent.new(
++      "@timestamp" => timestamp,
++      "event" => { "category" => ["authentication"], "outcome" => "failure" },
++      "source" => { "ip" => ip }
++    )
++  end
++
++  def successful_login(ip, timestamp)
++    FakeEvent.new(
++      "@timestamp" => timestamp,
++      "event" => { "category" => ["authentication"], "outcome" => "success" },
++      "source" => { "ip" => ip }
++    )
++  end
+ end
+ 
+ RiskScorerTest.new.run

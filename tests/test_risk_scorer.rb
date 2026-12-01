@@ -204,6 +204,76 @@ class RiskScorerTest
     raise "out-of-range risk score threshold was accepted"
   end
 
+
+  def test_brute_force_starts_at_threshold_within_window
+    scorer = build_scorer("70")
+    events = (0...6).map { |i| failed_login("203.0.113.45", "2026-12-01T10:00:%02dZ" % i) }
+    events.each { |event| scorer.send(:filter, event) }
+
+    assert_equal 5, events[3].get("[event][risk_score]"), "4th failure is still a single failure"
+    assert_equal 4, events[3].get("[soc][risk][failed_logins_in_window]"), "4th failure window count"
+    assert_equal 70, events[4].get("[event][risk_score]"), "5th failure gets brute force weight"
+    assert_equal "high", events[4].get("[soc][risk][status]"), "5th failure is high risk"
+    assert_equal %w[authentication_failure brute_force], events[4].get("[soc][risk][reasons]"), "brute force reasons"
+    assert_equal ["T1110"], events[4].get("[threat][technique][id]"), "MITRE technique"
+    assert_equal 70, events[5].get("[event][risk_score]"), "every further failure stays high"
+  end
+
+  def test_failures_outside_window_are_forgotten
+    scorer = build_scorer("70")
+    4.times { |i| scorer.send(:filter, failed_login("203.0.113.45", "2026-12-01T10:00:%02dZ" % i)) }
+    late = failed_login("203.0.113.45", "2026-12-01T10:10:00Z")
+
+    scorer.send(:filter, late)
+
+    assert_equal 1, late.get("[soc][risk][failed_logins_in_window]"), "old failures dropped from window"
+    assert_equal 5, late.get("[event][risk_score]"), "no brute force after window expired"
+  end
+
+  def test_brute_force_is_counted_per_ip
+    scorer = build_scorer("70")
+    4.times { |i| scorer.send(:filter, failed_login("203.0.113.45", "2026-12-01T10:00:%02dZ" % i)) }
+    other = failed_login("198.51.100.20", "2026-12-01T10:00:05Z")
+
+    scorer.send(:filter, other)
+
+    assert_equal 1, other.get("[soc][risk][failed_logins_in_window]"), "other IP has its own counter"
+    assert_equal 5, other.get("[event][risk_score]"), "other IP is not brute forcing"
+  end
+
+  def test_successful_login_after_brute_force_is_high
+    scorer = build_scorer("70")
+    5.times { |i| scorer.send(:filter, failed_login("203.0.113.45", "2026-12-01T10:00:%02dZ" % i)) }
+    success = successful_login("203.0.113.45", "2026-12-01T10:00:06Z")
+
+    scorer.send(:filter, success)
+
+    assert_equal 85, success.get("[event][risk_score]"), "success after brute force score"
+    assert_equal ["success_after_brute_force"], success.get("[soc][risk][reasons]"), "success after brute force reason"
+    assert_equal "high", success.get("[soc][risk][status]"), "success after brute force is high"
+  end
+
+  def test_normal_successful_login_is_low
+    scorer = build_scorer("70")
+    success = successful_login("203.0.113.45", "2026-12-01T10:00:06Z")
+
+    scorer.send(:filter, success)
+
+    assert_equal 0, success.get("[event][risk_score]"), "plain successful login score"
+    assert_equal "low", success.get("[soc][risk][status]"), "plain successful login status"
+  end
+
+  def test_rejects_invalid_brute_force_params
+    [{ "brute_force_threshold" => "1" }, { "brute_force_window_seconds" => "0" }].each do |params|
+      begin
+        Object.new.send(:register, { "threshold" => "70" }.merge(params))
+      rescue ArgumentError
+        next
+      end
+      raise "invalid brute force params were accepted: #{params.inspect}"
+    end
+  end
+
   def run
     tests = %i[
       test_scores_windows_process_chain_and_caps_score
@@ -217,6 +287,12 @@ class RiskScorerTest
       test_base64_command_adds_fifty_five
       test_marks_unmatched_events_as_low
       test_rejects_out_of_range_threshold
+      test_brute_force_starts_at_threshold_within_window
+      test_failures_outside_window_are_forgotten
+      test_brute_force_is_counted_per_ip
+      test_successful_login_after_brute_force_is_high
+      test_normal_successful_login_is_low
+      test_rejects_invalid_brute_force_params
     ]
     tests.each { |test| public_send(test) }
     puts "#{tests.length} risk scorer tests passed"
@@ -228,6 +304,22 @@ class RiskScorerTest
     scorer = Object.new
     scorer.send(:register, { "threshold" => threshold })
     scorer
+  end
+
+  def failed_login(ip, timestamp)
+    FakeEvent.new(
+      "@timestamp" => timestamp,
+      "event" => { "category" => ["authentication"], "outcome" => "failure" },
+      "source" => { "ip" => ip }
+    )
+  end
+
+  def successful_login(ip, timestamp)
+    FakeEvent.new(
+      "@timestamp" => timestamp,
+      "event" => { "category" => ["authentication"], "outcome" => "success" },
+      "source" => { "ip" => ip }
+    )
   end
 end
 

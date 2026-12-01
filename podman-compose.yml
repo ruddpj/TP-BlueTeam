@@ -128,6 +128,8 @@ services:
     image: docker.elastic.co/logstash/logstash:8.11.0
     environment:
       RISK_SCORE_THRESHOLD: ${RISK_SCORE_THRESHOLD:-70}
+      BRUTE_FORCE_THRESHOLD: ${BRUTE_FORCE_THRESHOLD:-5}
+      BRUTE_FORCE_WINDOW_SECONDS: ${BRUTE_FORCE_WINDOW_SECONDS:-300}
     volumes:
       - ./logstash.conf:/usr/share/logstash/pipeline/logstash.conf:ro,z
       - ./scripts/risk_scorer.rb:/usr/share/logstash/scripts/risk_scorer.rb:ro,z
