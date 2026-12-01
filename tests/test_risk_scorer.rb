@@ -48,10 +48,10 @@ class RiskScorerTest
     )
 
     assert_equal [event], scorer.send(:filter, event), "filter return value"
-    assert_equal 100, event.get("[event][risk_score]"), "capped risk score"
+    assert_equal 75, event.get("[event][risk_score]"), "combined risk score"
     assert_equal "high", event.get("[soc][risk][status]"), "high risk status"
     assert_equal(
-      %w[authentication_failure suspicious_process_parent suspicious_payload_pattern],
+      %w[authentication_failure shell_risky_context suspicious_payload_pattern],
       event.get("[soc][risk][reasons]"),
       "risk reasons"
     )
@@ -107,12 +107,80 @@ class RiskScorerTest
   def test_uses_threshold_from_script_params
     scorer = build_scorer("25")
     event = FakeEvent.new(
+      "event" => { "category" => ["authentication"], "outcome" => "failure", "failure_count" => 2 }
+    )
+
+    scorer.send(:filter, event)
+
+    assert_equal 25, event.get("[event][risk_score]"), "multiple failure risk score"
+    assert_equal "high", event.get("[soc][risk][status]"), "status at configured threshold"
+  end
+
+  def test_single_failed_login_adds_five
+    scorer = build_scorer
+    event = FakeEvent.new(
       "event" => { "category" => ["authentication"], "outcome" => "failure" }
     )
 
     scorer.send(:filter, event)
 
-    assert_equal "high", event.get("[soc][risk][status]"), "status at configured threshold"
+    assert_equal 5, event.get("[event][risk_score]"), "single failure risk score"
+    assert_equal ["authentication_failure"], event.get("[soc][risk][reasons]"), "single failure reason"
+  end
+
+  def test_multiple_failed_logins_add_twenty_five
+    scorer = build_scorer
+    event = FakeEvent.new(
+      "event" => { "category" => ["authentication"], "outcome" => "failure" },
+      "authentication" => { "failure_count" => 4 }
+    )
+
+    scorer.send(:filter, event)
+
+    assert_equal 25, event.get("[event][risk_score]"), "multiple failure risk score"
+    assert_equal ["multiple_authentication_failures"], event.get("[soc][risk][reasons]"), "multiple failure reason"
+  end
+
+  def test_normal_shell_execution_adds_five
+    scorer = build_scorer
+    event = FakeEvent.new(
+      "process" => { "name" => "C:\\Windows\\System32\\cmd.exe" }
+    )
+
+    scorer.send(:filter, event)
+
+    assert_equal 5, event.get("[event][risk_score]"), "normal shell risk score"
+    assert_equal ["shell_execution"], event.get("[soc][risk][reasons]"), "normal shell reason"
+  end
+
+  def test_shell_in_risky_context_adds_forty
+    scorer = build_scorer
+    event = FakeEvent.new(
+      "process" => {
+        "name" => "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        "parent" => { "name" => "WINWORD.EXE" }
+      }
+    )
+
+    scorer.send(:filter, event)
+
+    assert_equal 40, event.get("[event][risk_score]"), "risky shell risk score"
+    assert_equal ["shell_risky_context"], event.get("[soc][risk][reasons]"), "risky shell reason"
+  end
+
+  def test_base64_command_adds_fifty_five
+    scorer = build_scorer
+    event = FakeEvent.new(
+      "process" => {
+        "name" => "powershell.exe",
+        "command_line" => "powershell.exe -EncodedCommand SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQAKQA="
+      }
+    )
+
+    scorer.send(:filter, event)
+
+    assert_equal 55, event.get("[event][risk_score]"), "base64 command risk score"
+    assert_equal ["base64_command"], event.get("[soc][risk][reasons]"), "base64 command reason"
   end
 
   def test_marks_unmatched_events_as_low
@@ -142,6 +210,11 @@ class RiskScorerTest
       test_records_threat_indicators_in_ecs_fields
       test_detects_url_encoded_payload_patterns
       test_uses_threshold_from_script_params
+      test_single_failed_login_adds_five
+      test_multiple_failed_logins_add_twenty_five
+      test_normal_shell_execution_adds_five
+      test_shell_in_risky_context_adds_forty
+      test_base64_command_adds_fifty_five
       test_marks_unmatched_events_as_low
       test_rejects_out_of_range_threshold
     ]
