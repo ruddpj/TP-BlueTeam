@@ -51,6 +51,7 @@ rozhodnutia, konzultácie s vedúcim projektu a úlohy členov tímu.
 | Zápisnica č. 5/2026 | 29.10.2026 | Spracovanie logov a návrh agentického systému | [📄 PDF](docs/zapisnice/Zápisnica%20č.%205_2026.pdf) |
 | Zápisnica č. 6/2026 | 05.11.2026 | Architektúra systému a integrácia technológií | [📄 PDF](docs/zapisnice/Zápisnica%20č.%206_2026.pdf) |
 | Zápisnica č. 7/2026 | 12.11.2026 | Spracovanie logov a rozhodovacie mechanizmy agenta | [📄 PDF](docs/zapisnice/Zápisnica%20č.%207_2026.pdf) |
+| - | 19.11.2026 | Stretnutie zrušené pre neprítomnosť vedúceho projektu | - |
 
 ---
 
