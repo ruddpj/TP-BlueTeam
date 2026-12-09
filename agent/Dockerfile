@@ -1,8 +1,14 @@
+FROM ghcr.io/astral-sh/uv:0.13.10 AS uv
+
 FROM python:3.12-slim
 
 WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY --from=uv /uv /uvx /bin/
+COPY pyproject.toml uv.lock ./
+RUN uv sync --locked --no-dev
+
+ENV PATH="/app/.venv/bin:$PATH"
+
 COPY main.py .
 
 EXPOSE 8000
