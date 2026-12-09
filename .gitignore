@@ -6,3 +6,4 @@ registry/
 .env
 .env.*
 !.env.example
+.vscode/

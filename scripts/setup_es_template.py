@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import time
@@ -50,10 +51,23 @@ INDEX_TEMPLATE = {
 
 
 def api_request(path, method="GET", body=None):
+    headers = {"Content-Type": "application/json"}
+    api_key = os.getenv("ELASTICSEARCH_API_KEY")
+    username = os.getenv("ELASTICSEARCH_USERNAME")
+    password = os.getenv("ELASTICSEARCH_PASSWORD")
+    if api_key:
+        headers["Authorization"] = f"ApiKey {api_key}"
+    elif username or password:
+        if not username or not password:
+            raise RuntimeError(
+                "Both ELASTICSEARCH_USERNAME and ELASTICSEARCH_PASSWORD are required"
+            )
+        credentials = base64.b64encode(f"{username}:{password}".encode()).decode()
+        headers["Authorization"] = f"Basic {credentials}"
     request = Request(
         f"{ELASTICSEARCH_URL}{path}",
         data=json.dumps(body).encode() if body is not None else None,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method=method,
     )
     with urlopen(request, timeout=10) as response:

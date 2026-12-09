@@ -1,11 +1,62 @@
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import MagicMock, call, patch
 from urllib.error import HTTPError
+from urllib.request import Request
 
 from scripts import setup_es_template
 
 
 class IndexTemplateTests(unittest.TestCase):
+    def test_api_request_adds_api_key_authorization(self):
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = b'{"ok": true}'
+        with (
+            patch.dict("os.environ", {"ELASTICSEARCH_API_KEY": "test-key"}, clear=True),
+            patch.object(
+                setup_es_template, "urlopen", return_value=response
+            ) as urlopen,
+        ):
+            setup_es_template.api_request("/")
+
+        request = urlopen.call_args.args[0]
+        self.assertIsInstance(request, Request)
+        self.assertEqual("ApiKey test-key", request.get_header("Authorization"))
+
+    def test_api_request_adds_basic_authorization(self):
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = b'{"ok": true}'
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "ELASTICSEARCH_USERNAME": "test-user",
+                    "ELASTICSEARCH_PASSWORD": "test-pass",
+                },
+                clear=True,
+            ),
+            patch.object(
+                setup_es_template, "urlopen", return_value=response
+            ) as urlopen,
+        ):
+            setup_es_template.api_request("/")
+
+        request = urlopen.call_args.args[0]
+        self.assertEqual(
+            "Basic dGVzdC11c2VyOnRlc3QtcGFzcw==",
+            request.get_header("Authorization"),
+        )
+
+    def test_api_request_rejects_partial_basic_credentials(self):
+        with (
+            patch.dict(
+                "os.environ",
+                {"ELASTICSEARCH_USERNAME": "test-user", "ELASTICSEARCH_PASSWORD": ""},
+                clear=True,
+            ),
+            self.assertRaisesRegex(RuntimeError, "Both ELASTICSEARCH_USERNAME"),
+        ):
+            setup_es_template.api_request("/")
+
     def test_installs_template_and_updates_current_data_stream_mappings(self):
         with patch.object(setup_es_template, "api_request") as request:
             setup_es_template.install_template()
