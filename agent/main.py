@@ -4,6 +4,7 @@ import logging
 import os
 import secrets
 import queue
+import ssl
 import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -81,7 +82,7 @@ def query_high_risk_events(state: AnalysisState) -> dict[str, dict[str, Any]]:
         method="POST",
     )
     try:
-        with urlopen(request, timeout=15) as response:
+        with urlopen(request, timeout=15, **elasticsearch_urlopen_kwargs()) as response:
             results = json.loads(response.read())
     except (HTTPError, URLError, TimeoutError) as error:
         raise RuntimeError(f"Elasticsearch ES|QL query failed: {error}") from error
@@ -104,6 +105,15 @@ def elasticsearch_headers() -> dict[str, str]:
         credentials = base64.b64encode(f"{username}:{password}".encode()).decode()
         headers["Authorization"] = f"Basic {credentials}"
     return headers
+
+
+def elasticsearch_urlopen_kwargs() -> dict[str, Any]:
+    if os.getenv("ELASTICSEARCH_TLS_VERIFY", "true").lower() in ("0", "false", "no"):
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        return {"context": context}
+    return {}
 
 
 def write_audit_record(
@@ -132,7 +142,7 @@ def write_audit_record(
         method="POST",
     )
     try:
-        with urlopen(request, timeout=15) as response:
+        with urlopen(request, timeout=15, **elasticsearch_urlopen_kwargs()) as response:
             response.read()
     except (HTTPError, URLError, TimeoutError) as error:
         raise RuntimeError(f"Writing the agent audit record failed: {error}") from error
