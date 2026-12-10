@@ -1,5 +1,7 @@
+import base64
 import json
 import os
+import ssl
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -50,13 +52,32 @@ INDEX_TEMPLATE = {
 
 
 def api_request(path, method="GET", body=None):
+    headers = {"Content-Type": "application/json"}
+    api_key = os.getenv("ELASTICSEARCH_API_KEY")
+    username = os.getenv("ELASTICSEARCH_USERNAME")
+    password = os.getenv("ELASTICSEARCH_PASSWORD")
+    if api_key:
+        headers["Authorization"] = f"ApiKey {api_key}"
+    elif username or password:
+        if not username or not password:
+            raise RuntimeError(
+                "Both ELASTICSEARCH_USERNAME and ELASTICSEARCH_PASSWORD are required"
+            )
+        credentials = base64.b64encode(f"{username}:{password}".encode()).decode()
+        headers["Authorization"] = f"Basic {credentials}"
     request = Request(
         f"{ELASTICSEARCH_URL}{path}",
         data=json.dumps(body).encode() if body is not None else None,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method=method,
     )
-    with urlopen(request, timeout=10) as response:
+    opener_kwargs = {}
+    if os.getenv("ELASTICSEARCH_TLS_VERIFY", "true").lower() in ("0", "false", "no"):
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        opener_kwargs["context"] = context
+    with urlopen(request, timeout=10, **opener_kwargs) as response:
         payload = response.read()
         return json.loads(payload) if payload else {}
 

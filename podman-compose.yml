@@ -60,6 +60,8 @@ services:
 
   elasticsearch:
     image: docker.elastic.co/elasticsearch/elasticsearch:8.11.0
+    profiles:
+      - local-elasticsearch
     environment:
       discovery.type: single-node
       xpack.security.enabled: "false"
@@ -75,11 +77,13 @@ services:
     image: python:3.12-alpine
     command: ["python", "/app/setup_es_template.py"]
     environment:
-      ELASTICSEARCH_URL: http://elasticsearch:9200
+      ELASTICSEARCH_URL: ${ELASTICSEARCH_URL:-http://elasticsearch:9200}
+      ELASTICSEARCH_USERNAME: ${ELASTICSEARCH_USERNAME:-}
+      ELASTICSEARCH_PASSWORD: ${ELASTICSEARCH_PASSWORD:-}
+      ELASTICSEARCH_API_KEY: ${ELASTICSEARCH_API_KEY:-}
+      ELASTICSEARCH_TLS_VERIFY: ${ELASTICSEARCH_TLS_VERIFY:-true}
     volumes:
       - ./scripts/setup_es_template.py:/app/setup_es_template.py:ro,z
-    depends_on:
-      - elasticsearch
     restart: on-failure
     networks:
       - ingestion-net
@@ -92,6 +96,7 @@ services:
       ELASTICSEARCH_USERNAME: ${ELASTICSEARCH_USERNAME:-}
       ELASTICSEARCH_PASSWORD: ${ELASTICSEARCH_PASSWORD:-}
       ELASTICSEARCH_API_KEY: ${ELASTICSEARCH_API_KEY:-}
+      ELASTICSEARCH_TLS_VERIFY: ${ELASTICSEARCH_TLS_VERIFY:-true}
       RISK_SCORE_THRESHOLD: ${RISK_SCORE_THRESHOLD:-70}
       ALERT_LOOKBACK_MINUTES: ${ALERT_LOOKBACK_MINUTES:-60}
       AGENT_WEBHOOK_TOKEN: ${AGENT_WEBHOOK_TOKEN:?Set AGENT_WEBHOOK_TOKEN in your environment}
@@ -130,14 +135,19 @@ services:
       RISK_SCORE_THRESHOLD: ${RISK_SCORE_THRESHOLD:-70}
       BRUTE_FORCE_THRESHOLD: ${BRUTE_FORCE_THRESHOLD:-5}
       BRUTE_FORCE_WINDOW_SECONDS: ${BRUTE_FORCE_WINDOW_SECONDS:-300}
+      ELASTICSEARCH_URL: ${ELASTICSEARCH_URL:-http://elasticsearch:9200}
+      ELASTICSEARCH_USERNAME: ${ELASTICSEARCH_USERNAME:-}
+      ELASTICSEARCH_PASSWORD: ${ELASTICSEARCH_PASSWORD:-}
+      ELASTICSEARCH_API_KEY: ${ELASTICSEARCH_API_KEY:-}
+      ELASTICSEARCH_TLS_VERIFY: ${ELASTICSEARCH_TLS_VERIFY:-true}
+      ELASTICSEARCH_SSL_VERIFICATION_MODE: ${ELASTICSEARCH_SSL_VERIFICATION_MODE:-full}
     volumes:
+      - ./logstash.yml:/usr/share/logstash/config/logstash.yml:ro,z
       - ./logstash.conf:/usr/share/logstash/pipeline/logstash.conf:ro,z
       - ./scripts/risk_scorer.rb:/usr/share/logstash/scripts/risk_scorer.rb:ro,z
       - ./threat-intel:/usr/share/logstash/config/threat-intel:ro,z
     depends_on:
       kafka:
-        condition: service_started
-      elasticsearch:
         condition: service_started
       threat-intel-updater:
         condition: service_started
