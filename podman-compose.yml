@@ -140,6 +140,7 @@ services:
       ELASTICSEARCH_TLS_VERIFY: ${ELASTICSEARCH_TLS_VERIFY:-true}
       ELASTICSEARCH_SSL_VERIFICATION_MODE: ${ELASTICSEARCH_SSL_VERIFICATION_MODE:-full}
     volumes:
+      - ./logstash.yml:/usr/share/logstash/config/logstash.yml:ro,z
       - ./logstash.conf:/usr/share/logstash/pipeline/logstash.conf:ro,z
       - ./scripts/risk_scorer.rb:/usr/share/logstash/scripts/risk_scorer.rb:ro,z
       - ./threat-intel:/usr/share/logstash/config/threat-intel:ro,z
