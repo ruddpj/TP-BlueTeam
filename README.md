@@ -52,7 +52,7 @@ rozhodnutia, konzultácie s vedúcim projektu a úlohy členov tímu.
 | Zápisnica č. 6/2026 | 05.11.2026 | Architektúra systému a integrácia technológií | [📄 PDF](docs/zapisnice/Zápisnica%20č.%206_2026.pdf) · [📋 JSON](docs/zapisnice/tyzden-06.json) |
 | Zápisnica č. 7/2026 | 12.11.2026 | Spracovanie logov a rozhodovacie mechanizmy agenta | [📄 PDF](docs/zapisnice/Zápisnica%20č.%207_2026.pdf) · [📋 JSON](docs/zapisnice/tyzden-07.json) |
 | - | 19.11.2026 | Stretnutie zrušené pre neprítomnosť vedúceho projektu | - |
-
+| Zápisnica č. 8/2026 | 26.11.2026 | Online konzultácia – stav vývoja a ďalší postup | [📄 PDF](docs/zapisnice/Zápisnica%20č.%208_2026.pdf) · [📋 JSON](docs/zapisnice/tyzden-08.json) |
 ---
 
 ## 👥 Spoznaj tím

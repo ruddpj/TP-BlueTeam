@@ -1,8 +1,30 @@
 {
   "tyzden": 8,
-  "datum": "25. 11. 2026",
-  "nazov": "",
-  "zapis_vypracoval": "",
-  "priebeh_stretnutia": "",
-  "zadane_ulohy": []
+  "datum": "26. 11. 2026",
+  "nazov": "Online konzultácia – stav vývoja a návrh ďalšieho postupu",
+  "zapis_vypracoval": "Marco Dzurilla",
+  "priebeh_stretnutia": "Počas online konzultácie členovia tímu predstavili aktuálny stav projektu a pokrok dosiahnutý za posledné dva týždne. Webová stránka bola aktualizovaná o zápisnice v skrátenej aj úplnej PDF verzii. Diskutovalo sa o vývoji ingestion pipeline, hodnotení rizikovosti logov a návrhu prepojenia Kibana Alerts, FastAPI a LangGraph na analýzu podozrivých udalostí. Vedúci projektu poskytol pripomienky k hodnotiacemu mechanizmu, evidencii spracovávaných udalostí a návrhu znalostnej databázy založenej predovšetkým na MITRE ATT&CK. Konzultácia sa venovala aj možnostiam testovania na serveri Pyctus, pripravovanému prístupu do Cyber Range a ďalšiemu postupu pri vývoji systému.",
+  "pdf": "Zápisnica č. 8_2026.pdf",
+  "zadane_ulohy": [
+    {
+      "uloha": "Pokračovať vo vývoji časti systému využívajúcej LangGraph, navrhnúť stavový diagram spracovania logov a doplniť vzory podozrivých udalostí spolu s ich skóre.",
+      "zodpovedny": "Boris, Damián"
+    },
+    {
+      "uloha": "Navrhnúť a implementovať znalostnú databázu útokov, zabezpečiť naplnenie vektorovej databázy a pripraviť nástroje na prácu s jej obsahom.",
+      "zodpovedny": "Marco Dzurilla, Adam Hoffmann"
+    },
+    {
+      "uloha": "Navrhnúť jednotný formát výstupov jazykových modelov a nástroje na zobrazenie identifikovaných útokov a odporúčaných opatrení.",
+      "zodpovedny": "Všetci členovia tímu"
+    },
+    {
+      "uloha": "Pokračovať vo vývoji a testovaní ingestion pipeline a prepojenia Kibana Alerts, FastAPI a LangGraph.",
+      "zodpovedny": "Členovia tímu"
+    },
+    {
+      "uloha": "Vypracovať zápisnicu z online konzultácie.",
+      "zodpovedny": "Marco Dzurilla"
+    }
+  ]
 }
